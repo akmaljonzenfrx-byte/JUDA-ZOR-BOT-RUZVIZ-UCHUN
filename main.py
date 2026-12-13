@@ -2,18 +2,21 @@
 """
 KAROCHI — TO'LIQ BITTA FAYL (main.py)
 Bosh menyu: ⚙️ Tekin nastroyka | 💎 Tekin almaz | 🤖 Murojaat
-python-telegram-bot 21.6 | SQLite yoki Neon Postgres | Flask keep-alive | Groq / OpenRouter AI
+Mini app: /app (Render) — balans, almaz paketlari, FF ID, buyurtma
+python-telegram-bot 21.6 | SQLite yoki Neon Postgres | Flask | Groq / OpenRouter AI
 requirements.txt: python-telegram-bot==21.6, flask, httpx, psycopg2-binary
 ENV: BOT_TOKEN, ADMIN_IDS, GROQ_API_KEY, OPENROUTER_API_KEY, DB_PATH, DATABASE_URL,
      BACKUP_CHAT, RENDER_EXTERNAL_URL, PORT
 """
 import os, re, html, time, random, string, shutil, sqlite3, asyncio, logging, threading, tempfile
+import hmac, hashlib, json
+from urllib.parse import parse_qsl
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from flask import Flask
+from flask import Flask, request, jsonify, Response
 from telegram import (InlineKeyboardButton as IB, InlineKeyboardMarkup as IM, KeyboardButton,
-                      ReplyKeyboardMarkup, Update)
+                      ReplyKeyboardMarkup, Update, WebAppInfo)
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, MessageHandler,
@@ -30,6 +33,7 @@ if IS_PG:
     import psycopg2
 PORT = int(os.getenv("PORT", "8080"))
 BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()
+EXT_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 TZ = timezone(timedelta(hours=5))
 HTML = ParseMode.HTML
 
@@ -99,6 +103,10 @@ S = {
     "proofs_chat": ("", "📣 Isbotlar kanali (@kanal yoki ID)", "text"),
     "support": ("@ruzvix", "📩 Support", "text"),
     "nast_ref": ("1", "🎁 Nastroyka uchun referral ishlatilsin", "bool"),
+    "card_no": ("8600 0000 0000 0000", "💳 Karta raqami (so'm)", "text"),
+    "card_name": ("ISM FAMILIYA", "👤 Karta egasi", "text"),
+    "card_ru": ("", "🇷🇺 Rus karta ma'lumoti (ixtiyoriy)", "text"),
+    "topup_min": ("10000", "💰 Minimal to'ldirish (so'm)", "int"),
     "ai_model_groq": ("llama-3.3-70b-versatile", "🧠 Groq modeli", "text"),
     "ai_model_or": ("meta-llama/llama-3.3-70b-instruct:free", "🧠 OpenRouter modeli", "text"),
     "ai_system": (D_SYS, "🧠 AI Coach system prompt", "text"),
@@ -173,6 +181,13 @@ CURSES = [
     "👁 Sirli xabar yetib keladi. Javob bermasang, o'zi keladi.",
 ]
 
+# Almaz paketlari: (almaz, bonus bilan almaz, narx so'mda)
+DPACKS = [
+    (110, 180, 11999), (220, 290, 23999), (341, 559, 35999), (451, 664, 47999),
+    (572, 936, 59999), (1166, 1908, 111999), (2398, 4247, 222222),
+    (6160, 10360, 555555), (12320, 15960, 1111111),
+]
+
 # ───────────────────────── DATABASE ─────────────────────────
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT, name TEXT, phone TEXT,
@@ -204,13 +219,20 @@ CREATE TABLE IF NOT EXISTS nmodels(id INTEGER PRIMARY KEY AUTOINCREMENT, brand_i
 CREATE TABLE IF NOT EXISTS npackages(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, emoji TEXT,
  refs INTEGER DEFAULT 0, price INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS ncodes(code TEXT PRIMARY KEY, user_id INTEGER, phone TEXT, pkg TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS topups(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER,
+ status TEXT, expires INTEGER, msg INTEGER, ts INTEGER);
 """
-MIGR = ["ALTER TABLE users ADD COLUMN theme TEXT DEFAULT 'olov'"]
+MIGR = [
+    "ALTER TABLE users ADD COLUMN theme TEXT DEFAULT 'olov'",
+    "ALTER TABLE users ADD COLUMN sum_bal INTEGER DEFAULT 0",
+    "ALTER TABLE orders ADD COLUMN notified INTEGER DEFAULT 1",
+]
 PGSCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
             .replace("INTEGER", "BIGINT").replace("REAL", "DOUBLE PRECISION"))
 IDTABLES = {"orders", "withdrawals", "prizes", "tasks", "items", "leagues", "channels", "promo_uses",
-            "nbrands", "nmodels", "npackages"}
+            "nbrands", "nmodels", "npackages", "topups"}
 db = None
+DB_LOCK = threading.RLock()
 
 
 class Row:
@@ -323,17 +345,20 @@ def connect():
 
 
 def ex(sql, a=()):
-    c = db.execute(sql, a)
-    db.commit()
-    return c
+    with DB_LOCK:
+        c = db.execute(sql, a)
+        db.commit()
+        return c
 
 
 def one(sql, a=()):
-    return db.execute(sql, a).fetchone()
+    with DB_LOCK:
+        return db.execute(sql, a).fetchone()
 
 
 def rows(sql, a=()):
-    return db.execute(sql, a).fetchall()
+    with DB_LOCK:
+        return db.execute(sql, a).fetchall()
 
 
 def st(k):
@@ -379,6 +404,10 @@ def fmt_sec(sec):
     return f"{h} soat {m} daqiqa" if h else f"{m} daqiqa"
 
 
+def fmt_sum(n):
+    return f"{int(n or 0):,}".replace(",", " ") + " so'm"
+
+
 def admin_ids():
     return set(ENV_ADMINS) | {r["id"] for r in rows("SELECT id FROM admins")}
 
@@ -399,16 +428,17 @@ def credit(uid, n):
     ex("UPDATE users SET balance=balance+?, earned=earned+? WHERE id=?", (n, max(n, 0), uid))
 
 
+def bal_som(uid):
+    r = get_user(uid)
+    return int(r["sum_bal"] or 0) if r else 0
+
+
 def tag(r):
     return "@" + esc(r["username"]) if r["username"] else f"ID:{r['id']}"
 
 
 def mention(r):
     return f'<a href="tg://user?id={r["id"]}">{esc(r["name"] or r["id"])}</a>'
-
-
-def theme_emoji(r):
-    return THEMES[r["theme"] or "olov"][0]
 
 
 def ensure_user(u, ref=None):
@@ -474,12 +504,6 @@ def share_link(uid):
     return f"https://t.me/{BOT['username']}?start=ref_{uid}"
 
 
-def tb(label):
-    """Inline tugma: bosilganda matn xabari kabi ishlaydi (t:<matn>)."""
-    return IB(label, callback_data="t:" + label)
-
-
-# Pastki tugmalar ranglari: qizil, yashil, ko'k navbatma-navbat (har bir tugma boshqa rangda)
 RK_COLORS = ["danger", "success", "primary"]
 
 
@@ -495,11 +519,20 @@ def rk(*rws):
     return ReplyKeyboardMarkup(out, resize_keyboard=True)
 
 
+def tb(label):
+    """Inline tugma: bosilganda matn xabari kabi ishlaydi (t:<matn>)."""
+    return IB(label, callback_data="t:" + label)
+
+
 def back(cb="a:home"):
     return [IB("⬅️ Orqaga", callback_data=cb)]
 
 
-# ───────────────────────── BOSH MENYU (3 TA TUGMA) ─────────────────────────
+def app_button(label="📱 Mini App"):
+    return IB(label, web_app=WebAppInfo(url=f"{EXT_URL}/app")) if EXT_URL else None
+
+
+# ───────────────────────── BOSH MENYU ─────────────────────────
 B_BACK = "⬅️ Orqaga"
 B_NAST = "⚙️ Tekin nastroyka"
 B_ALMAZ = "💎 Tekin almaz"
@@ -519,6 +552,7 @@ B_LVL = "🥇 Mening darajam"
 B_SHOP = "🛒 O'yin Do'koni"
 B_YT = "🎥 Youtuber Xizmatlari"
 B_HORROR = "👻 Qorong'u dunyo"
+B_WALLET = "💰 Mening balansim"
 
 L_SPIN, L_MYSPIN, L_BONUS = "🎰 Spin qilish", "📊 Mening spinlarim", "🎁 Bonus spin olish"
 L_PHIST = "📜 Mening promo tarixim"
@@ -528,6 +562,7 @@ L_AICHAT, L_AICHAR, L_AINICK = "🤖 AI Suhbat", "🎭 Personaj Ovozida AI", "�
 L_AISENS = "🎯 AI Sensitivity"
 L_SVC, L_MYORD = "📺 Xizmatlar ro'yxati", "📰 Mening Buyurtmalarim"
 L_FACT, L_STORY, L_CURSE = "🤯 Dahshat fakt", "👻 Qo'rqinchli hikoya", "🔮 Qarg'ish"
+L_TOPUP, L_DBUY = "💳 Balans to'ldirish", "💎 Almaz sotib olish"
 CATS = {"direct": "💎 To'g'ridan-to'g'ri yechish", "pack": "🎁 Naborlar", "emote": "🕺 Emotsiyalar",
         "skin": "🛡 Stenkalar & Skinlar", "service": "🎥 Youtuber xizmatlari"}
 MODES = ["BR-Ranked", "CS-Ranked", "Ultimatum"]
@@ -542,7 +577,11 @@ def main_kb(uid=0):
 
 def almaz_kb():
     return rk([B_EARN, B_PROMO], [B_SPIN, B_BOXMENU], [B_ZAR, B_GUESS], [B_PARTNER, B_TOP],
-              [B_PROF, B_LVL], [B_SHOP, B_YT], [B_HORROR], [B_BACK])
+              [B_PROF, B_LVL], [B_SHOP, B_YT], [B_HORROR], [B_WALLET], [B_BACK])
+
+
+def wallet_kb():
+    return rk([L_TOPUP], [L_DBUY], [B_BACK])
 
 
 async def home(update, ctx):
@@ -636,15 +675,17 @@ async def finish_verify(update, ctx):
 
 
 async def start(update, ctx):
-    ref = None
-    if ctx.args and ctx.args[0].startswith("ref_"):
+    ref, arg = None, (ctx.args[0] if ctx.args else "")
+    if arg.startswith("ref_"):
         try:
-            ref = int(ctx.args[0][4:])
+            ref = int(arg[4:])
         except ValueError:
             pass
     ensure_user(update.effective_user, ref)
     clrst(ctx)
     if await gate(update, ctx):
+        if arg == "topup":
+            return await topup_start(update, ctx)
         await say(update, st("welcome"), main_kb(update.effective_user.id))
 
 
@@ -953,7 +994,6 @@ async def cb_nai(update, ctx, a):
     await phone_menu(update, ctx)
 
 
-# Admin: tekin nastroyka boshqaruvi
 async def cb_na(update, ctx, a):
     q = update.callback_query
     s = a[1] if len(a) > 1 else "l"
@@ -1288,7 +1328,6 @@ async def cb_zt(update, ctx, a):
         res = f"😔 Yutqazdingiz. -{ZAR_COST} 💎"
     await aedit(update, f"🎲 Siz: <b>{me}</b> | Bot: <b>{bot_}</b>\n\n{res}\n💎 Balans: <b>{get_user(uid)['balance']}</b>",
                 IM([[IB("🎲 Yana", callback_data="zt")], [tb(B_BACK)]]))
-    return None
 
 
 # Son tanlash
@@ -1324,7 +1363,6 @@ async def cb_gs(update, ctx, a):
         res = f"😔 Noto'g'ri. Bot {secret} deb o'ylagan edi."
     await aedit(update, f"🔢 {res}\n💎 Balans: <b>{get_user(uid)['balance']}</b>",
                 IM([[IB("🔁 Yana", callback_data="gm")], [tb(B_BACK)]]))
-    return None
 
 
 # Reyting / daraja / profil
@@ -1644,6 +1682,141 @@ async def st_pp_bio(update, ctx, s, t):
     await say(update, "✅ Izoh saqlandi!", rk([L_FIND], [L_AD], [L_PASS], [L_GUIDE], [B_BACK]))
 
 
+# ───────────────────────── 💰 BALANS VA ALMAZ SOTIB OLISH ─────────────────────────
+async def wallet_menu(update, ctx):
+    clrst(ctx)
+    uid = update.effective_user.id
+    await say(update, f"💰 <b>Mening balansim</b>\n\nPul balansi: <b>{fmt_sum(bal_som(uid))}</b>\n\n"
+                      "Balansni to'ldiring yoki almaz sotib oling 👇", wallet_kb())
+
+
+async def topup_start(update, ctx):
+    setst(ctx, "tp_amt")
+    await say(update, f"💳 <b>Balans to'ldirish</b>\n\nQancha so'm to'ldirmoqchisiz?\n"
+                      f"Minimal: <b>{fmt_sum(sti('topup_min'))}</b>\nSummani raqamda yozing:", rk([B_BACK]))
+
+
+async def st_tp_amt(update, ctx, s, t):
+    digits = t.strip().replace(" ", "")
+    if not re.fullmatch(r"\d{4,9}", digits):
+        return await say(update, "❌ Faqat raqam yozing.")
+    amt = int(digits)
+    if amt < sti("topup_min"):
+        return await say(update, f"❌ Minimal summa: {fmt_sum(sti('topup_min'))}")
+    uid = update.effective_user.id
+    tid = ex("INSERT INTO topups(user_id,amount,status,expires,msg,ts) VALUES(?,?,'waiting',?,0,?)",
+             (uid, amt, ts() + 300, ts())).lastrowid
+    setst(ctx, "tp_chek", id=tid)
+    ru = st("card_ru").strip()
+    extra = f"\n\n🇷🇺 {esc(ru)}" if ru else ""
+    await say(update, f"💳 <b>To'lov ma'lumotlari</b>\n\n"
+                      f"💰 Summa: <b>{fmt_sum(amt)}</b>\n"
+                      f"💳 Karta: <code>{esc(st('card_no'))}</code>\n"
+                      f"👤 Ism: {esc(st('card_name'))}{extra}\n\n"
+                      "⏳ <b>5 daqiqa</b> ichida to'lovni amalga oshiring.\n"
+                      "Keyin to'lov chekini (rasm yoki matn) yuboring.", rk([B_BACK]))
+
+
+def tp_text(tid):
+    t = one("SELECT * FROM topups WHERE id=?", (tid,))
+    u = get_user(t["user_id"])
+    return (f"💳 <b>Balans to'ldirish #{tid}</b>\n👤 {mention(u)} ({tag(u)})\n"
+            f"💰 {fmt_sum(t['amount'])}\n📌 {t['status']}")
+
+
+def tp_kb(tid):
+    return IM([[IB("✅ Tasdiqlash", callback_data=f"tp:ok:{tid}"), IB("❌ Rad etish", callback_data=f"tp:no:{tid}")]])
+
+
+async def tp_receipt(update, ctx, s):
+    m = update.effective_message
+    uid = update.effective_user.id
+    tp = one("SELECT * FROM topups WHERE id=? AND user_id=? AND status='waiting'", (s["id"], uid))
+    clrst(ctx)
+    if not tp:
+        return await say(update, "❌ To'lov so'rovi topilmadi.", wallet_kb())
+    if tp["expires"] < ts():
+        ex("UPDATE topups SET status='expired' WHERE id=?", (tp["id"],))
+        return await say(update, "⏰ 5 daqiqa vaqt tugadi. Qaytadan boshlang.", wallet_kb())
+    ex("UPDATE topups SET status='pending', msg=? WHERE id=?", (m.message_id, tp["id"]))
+    await say(update, "✅ Chek qabul qilindi! Admin tekshirgandan keyin balansingizga qo'shiladi.", wallet_kb())
+    for a in admin_ids():
+        try:
+            await ctx.bot.forward_message(a, uid, m.message_id)
+            await ctx.bot.send_message(a, tp_text(tp["id"]), parse_mode=HTML, reply_markup=tp_kb(tp["id"]))
+        except Exception:
+            pass
+
+
+async def cb_tp(update, ctx, a):
+    q = update.callback_query
+    t = one("SELECT * FROM topups WHERE id=?", (int(a[2]),))
+    if not t or t["status"] != "pending":
+        return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
+    if a[1] == "ok":
+        ex("UPDATE topups SET status='done' WHERE id=?", (t["id"],))
+        ex("UPDATE users SET sum_bal=COALESCE(sum_bal,0)+? WHERE id=?", (t["amount"], t["user_id"]))
+        msg, mark = f"✅ Balansingizga {fmt_sum(t['amount'])} qo'shildi!", "✅ TASDIQLANDI"
+    else:
+        ex("UPDATE topups SET status='rejected' WHERE id=?", (t["id"],))
+        msg, mark = "❌ To'lov cheki rad etildi. Support bilan bog'laning.", "❌ RAD ETILDI"
+    await q.answer("Bajarildi")
+    await aedit(update, tp_text(t["id"]) + f"\n\n<b>{mark}</b>")
+    try:
+        await ctx.bot.send_message(t["user_id"], msg)
+    except Exception:
+        pass
+
+
+async def dbuy_menu(update, ctx):
+    clrst(ctx)
+    uid = update.effective_user.id
+    lines = [f"💎 <b>{dm}</b> (🎁 bonus bilan {bonus}) — {fmt_sum(uzs)}" for dm, bonus, uzs in DPACKS]
+    kb = [[IB(f"💎 {dm} — {fmt_sum(uzs)}", callback_data=f"dp:{i}")] for i, (dm, _, uzs) in enumerate(DPACKS)]
+    pa = app_button()
+    if pa:
+        kb.append([pa])
+    kb.append([IB("💳 Balans to'ldirish", callback_data="tu:go")])
+    await say(update, f"💎 <b>Almaz sotib olish</b>\n\n💰 Balansingiz: <b>{fmt_sum(bal_som(uid))}</b>\n\n"
+                      + "\n".join(lines) + "\n\nPaketni tanlang 👇", IM(kb))
+
+
+async def cb_dp(update, ctx, a):
+    q = update.callback_query
+    uid = q.from_user.id
+    i = int(a[1])
+    dm, bonus, uzs = DPACKS[i]
+    await q.answer()
+    if bal_som(uid) < uzs:
+        return await say(update, f"❌ Balans yetarli emas.\n💰 Kerak: {fmt_sum(uzs)}\n"
+                                 f"💰 Sizda: {fmt_sum(bal_som(uid))}\n\nAvval balansni to'ldiring 👇",
+                         rk([L_TOPUP], [B_BACK]))
+    setst(ctx, "dm_ffid", i=i)
+    await say(update, f"💎 <b>{dm} almaz</b> (bonus bilan {bonus}) — {fmt_sum(uzs)}\n\n"
+                      "🆔 Free Fire ID raqamingizni yuboring:", rk([B_BACK]))
+
+
+async def cb_tu(update, ctx, a):
+    await update.callback_query.answer()
+    await topup_start(update, ctx)
+
+
+async def st_dm_ffid(update, ctx, s, t):
+    uid = update.effective_user.id
+    if not re.fullmatch(r"\d{5,15}", t.strip()):
+        return await say(update, "❌ FF ID faqat raqam (5-15 ta).")
+    dm, bonus, uzs = DPACKS[s["i"]]
+    clrst(ctx)
+    if bal_som(uid) < uzs:
+        return await say(update, "❌ Balans yetarli emas.", wallet_kb())
+    upd(uid, ff_id=t.strip())
+    oid = ex("INSERT INTO orders(user_id,item_id,name,cat,price,ff_id,note,status,ts,notified) "
+             "VALUES(?,?,?,?,?,?,?,'pending',?,0)",
+             (uid, 0, f"{dm} 💎", "dm", uzs, t.strip(), f"Bonus bilan: {bonus} 💎", ts())).lastrowid
+    await say(update, f"✅ <b>Buyurtma #{oid} qabul qilindi!</b>\n\n💰 {fmt_sum(uzs)} admin bajargandan keyin "
+                      "balansingizdan yechiladi.\nAdmin tez orada bajaradi.", wallet_kb())
+
+
 # ───────────────────────── 🛒 DO'KON VA XIZMATLAR ─────────────────────────
 async def shop_menu(update, ctx):
     clrst(ctx)
@@ -1725,7 +1898,8 @@ async def create_order(ctx, uid, i, ff, note):
     if r["balance"] < i["price"]:
         return None
     ex("UPDATE users SET balance=balance-? WHERE id=?", (i["price"], uid))
-    oid = ex("INSERT INTO orders(user_id,item_id,name,cat,price,ff_id,note,status,ts) VALUES(?,?,?,?,?,?,?,'pending',?)",
+    oid = ex("INSERT INTO orders(user_id,item_id,name,cat,price,ff_id,note,status,ts,notified) "
+             "VALUES(?,?,?,?,?,?,?,'pending',?,1)",
              (uid, i["id"], i["name"], i["cat"], i["price"], ff, note, ts())).lastrowid
     await notify_admins(ctx, ord_text(oid), ord_kb(oid))
     return oid
@@ -1734,8 +1908,10 @@ async def create_order(ctx, uid, i, ff, note):
 def ord_text(oid):
     o = one("SELECT * FROM orders WHERE id=?", (oid,))
     u = get_user(o["user_id"])
-    return (f"🧾 <b>Buyurtma #{oid}</b>\n👤 {mention(u)} ({tag(u)})\n📦 {esc(o['name'])} [{o['cat']}]\n💎 {o['price']}\n"
-            f"🆔 FF ID: <code>{esc(o['ff_id']) or '—'}</code>\n📝 {esc(o['note']) or '—'}\n📌 {o['status']}")
+    price = fmt_sum(o["price"]) if o["cat"] == "dm" else f"💎 {o['price']}"
+    return (f"🧾 <b>Buyurtma #{oid}</b>\n👤 {mention(u)} ({tag(u)})\n📦 {esc(o['name'])} [{o['cat']}]\n"
+            f"💰 {price}\n🆔 FF ID: <code>{esc(o['ff_id']) or '—'}</code>\n"
+            f"📝 {esc(o['note']) or '—'}\n📌 {o['status']}")
 
 
 def ord_kb(oid):
@@ -1784,7 +1960,8 @@ async def my_orders(update, ctx):
         return await say(update, "📰 Sizda hali buyurtmalar yo'q.")
     em = {"pending": "⏳ Kutilmoqda", "done": "✅ Bajarildi", "rejected": "❌ Rad etildi"}
     await say(update, "📰 <b>Mening buyurtmalarim:</b>\n\n" + "\n".join(
-        f"#{o['id']} • {esc(o['name'])} • 💎{o['price']} • {em.get(o['status'], o['status'])}" for o in rs))
+        f"#{o['id']} • {esc(o['name'])} • {fmt_sum(o['price']) if o['cat'] == 'dm' else '💎' + str(o['price'])} • "
+        f"{em.get(o['status'], o['status'])}" for o in rs))
 
 
 async def cb_ord(update, ctx, a):
@@ -1793,18 +1970,46 @@ async def cb_ord(update, ctx, a):
     if not o or o["status"] != "pending":
         return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
     if a[1] == "ok":
+        if o["cat"] == "dm":
+            if bal_som(o["user_id"]) < o["price"]:
+                return await q.answer("❌ Foydalanuvchi balansi yetarli emas", show_alert=True)
+            ex("UPDATE users SET sum_bal=sum_bal-? WHERE id=?", (o["price"], o["user_id"]))
+            msg = (f"✅ Buyurtma #{o['id']} ({o['name']}) bajarildi!\n"
+                   f"💰 {fmt_sum(o['price'])} balansingizdan yechildi.")
+        else:
+            msg = f"✅ Buyurtma #{o['id']} ({o['name']}) bajarildi!"
         ex("UPDATE orders SET status='done' WHERE id=?", (o["id"],))
-        msg, mark = f"✅ Buyurtma #{o['id']} ({o['name']}) bajarildi!", "✅ BAJARILDI"
+        mark = "✅ BAJARILDI"
     else:
         ex("UPDATE orders SET status='rejected' WHERE id=?", (o["id"],))
-        ex("UPDATE users SET balance=balance+? WHERE id=?", (o["price"], o["user_id"]))
-        msg, mark = f"❌ Buyurtma #{o['id']} rad etildi. 💎 {o['price']} qaytarildi.", "❌ RAD ETILDI"
+        if o["cat"] != "dm":
+            ex("UPDATE users SET balance=balance+? WHERE id=?", (o["price"], o["user_id"]))
+            msg = f"❌ Buyurtma #{o['id']} rad etildi. 💎 {o['price']} qaytarildi."
+        else:
+            msg = f"❌ Buyurtma #{o['id']} rad etildi."
+        mark = "❌ RAD ETILDI"
     await q.answer("Bajarildi")
     await aedit(update, ord_text(o["id"]) + f"\n\n<b>{mark}</b>")
     try:
         await ctx.bot.send_message(o["user_id"], msg)
     except Exception:
         pass
+
+
+async def notify_loop(bot):
+    """Mini app va bot orqali kelgan yangi (notified=0) buyurtmalarni adminlarga yuboradi."""
+    while True:
+        try:
+            for o in rows("SELECT id FROM orders WHERE notified=0 AND status='pending' ORDER BY id LIMIT 20"):
+                for a in admin_ids():
+                    try:
+                        await bot.send_message(a, ord_text(o["id"]), parse_mode=HTML, reply_markup=ord_kb(o["id"]))
+                    except Exception:
+                        pass
+                ex("UPDATE orders SET notified=1 WHERE id=?", (o["id"],))
+        except Exception:
+            log.exception("notify loop")
+        await asyncio.sleep(5)
 
 
 # ───────────────────────── 👻 QORONG'U DUNYO ─────────────────────────
@@ -1827,16 +2032,13 @@ async def curse_send(update, ctx):
 
 
 # ───────────────────────── 👑 ADMIN PANEL ─────────────────────────
-TASKS = set()
-
-
 def adm_kb():
     return IM([
         [IB("📊 Statistika", callback_data="a:stats"), IB("📢 Xabar yuborish", callback_data="a:bc")],
         [IB("👥 Foydalanuvchi", callback_data="a:usr"), IB("⚙️ Sozlamalar", callback_data="as:l:0")],
         [IB("📣 Majburiy obuna", callback_data="ac:l"), IB("🎁 Promo kodlar", callback_data="ap:l")],
         [IB("🎰 Spin sovrinlari", callback_data="ar:l"), IB("✅ Bonus tasklar", callback_data="at:l")],
-        [IB("🛒 Do'kon / Xizmatlar", callback_data="ae:l"), IB("🧾 Buyurtmalar", callback_data="a:od")],
+        [IB("🛒 Do'kon / Xizmatlar", callback_data="ae:l"), IB("🧾 Buyurtma / To'lov", callback_data="a:od")],
         [IB("📱 Tekin nastroyka", callback_data="na:l"), IB("🏅 Ligalar", callback_data="al:l")],
         [IB("🛡 Adminlar", callback_data="aa:l")],
         [IB("💾 Backup", callback_data="a:bk"), IB("♻️ Restore", callback_data="a:rs")],
@@ -1868,17 +2070,17 @@ async def cb_a(update, ctx, a):
         n = lambda sql, p=(): one(sql, p)[0]
         day0 = int(now().replace(hour=0, minute=0, second=0).timestamp())
         act = ts() - sti("ad_hours") * 3600
-        PEND_O = "SELECT COUNT(*) FROM orders WHERE status='pending'"
-        PEND_W = "SELECT COUNT(*) FROM withdrawals WHERE status='pending'"
         txt = ("📊 <b>Statistika</b>\n\n"
                f"👥 Foydalanuvchilar: {n('SELECT COUNT(*) FROM users')} (tasdiqlangan: {n('SELECT COUNT(*) FROM users WHERE verified=1')})\n"
                f"🆕 Bugun qo'shilgan: {n('SELECT COUNT(*) FROM users WHERE joined>?', (day0,))}\n"
                f"🚫 Banlangan: {n('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
                f"💎 Jami balans: {n('SELECT COALESCE(SUM(balance),0) FROM users')} | Jami topilgan: {n('SELECT COALESCE(SUM(earned),0) FROM users')}\n"
+               f"💰 So'm balanslar jami: {fmt_sum(n('SELECT COALESCE(SUM(sum_bal),0) FROM users'))}\n"
                f"🎰 Spinlar: {n('SELECT COALESCE(SUM(spins_total),0) FROM users')}\n"
                f"🔐 Nastroyka kodlari: {n('SELECT COUNT(*) FROM ncodes')}\n"
-               f"🧾 Kutilayotgan buyurtma: {n(PEND_O)}\n"
-               f"💳 Kutilayotgan yechish: {n(PEND_W)}\n"
+               f"🧾 Kutilayotgan buyurtma: {n(chr(83)+'ELECT COUNT(*) FROM orders WHERE status=' + chr(39) + 'pending' + chr(39))}\n"
+               f"💳 Kutilayotgan yechish: {n(chr(83)+'ELECT COUNT(*) FROM withdrawals WHERE status=' + chr(39) + 'pending' + chr(39))}\n"
+               f"💳 Kutilayotgan to'lov: {n(chr(83)+'ELECT COUNT(*) FROM topups WHERE status=' + chr(39) + 'pending' + chr(39))}\n"
                f"📢 Faol sherik e'lonlari: {n('SELECT COUNT(*) FROM partner_ads WHERE ts>?', (act,))}")
         await q.answer()
         await aedit(update, txt, IM([back()]))
@@ -1903,13 +2105,16 @@ async def cb_a(update, ctx, a):
         await q.answer()
         os_ = rows("SELECT id FROM orders WHERE status='pending' ORDER BY id LIMIT 10")
         ws = rows("SELECT id FROM withdrawals WHERE status='pending' ORDER BY id LIMIT 10")
-        if not os_ and not ws:
-            return await aedit(update, "🧾 Kutilayotgan buyurtma va yechishlar yo'q ✅", IM([back()]))
-        await aedit(update, f"🧾 Kutilayotgan: {len(os_)} buyurtma, {len(ws)} yechish (pastda)", IM([back()]))
+        tps = rows("SELECT id FROM topups WHERE status='pending' ORDER BY id LIMIT 10")
+        if not os_ and not ws and not tps:
+            return await aedit(update, "🧾 Kutilayotgan buyurtma, yechish va to'lovlar yo'q ✅", IM([back()]))
+        await aedit(update, f"🧾 Kutilayotgan: {len(os_)} buyurtma, {len(ws)} yechish, {len(tps)} to'lov (pastda)", IM([back()]))
         for o in os_:
             await q.message.reply_text(ord_text(o["id"]), parse_mode=HTML, reply_markup=ord_kb(o["id"]))
         for w in ws:
             await q.message.reply_text(wd_text(w["id"]), parse_mode=HTML, reply_markup=wd_kb(w["id"]))
+        for t in tps:
+            await q.message.reply_text(tp_text(t["id"]), parse_mode=HTML, reply_markup=tp_kb(t["id"]))
     elif s == "bk" and IS_PG:
         await q.answer("✅ Postgres (Neon) ishlatilmoqda — ma'lumotlar doim saqlanadi.", show_alert=True)
     elif s == "rs" and IS_PG:
@@ -1927,6 +2132,9 @@ async def cb_a(update, ctx, a):
         setst(ctx, "adm_rs")
         await q.answer()
         await aedit(update, "♻️ <b>Restore</b>\n\nOldin olingan <code>.db</code> faylni yuboring.\n⚠️ Joriy baza almashtiriladi!", IM([back()]))
+
+
+TASKS = set()
 
 
 async def do_broadcast(ctx, admin_chat, src_chat, src_msg):
@@ -1966,9 +2174,10 @@ async def adm_media(update, ctx, s):
         except Exception:
             os.remove(tmp)
             return await say(update, "❌ Noto'g'ri baza fayli.")
-        db.close()
-        shutil.move(tmp, DB_PATH)
-        connect()
+        with DB_LOCK:
+            db.close()
+            shutil.move(tmp, DB_PATH)
+            connect()
         clrst(ctx)
         await say(update, "✅ Baza tiklandi!", main_kb(update.effective_user.id))
 
@@ -1978,7 +2187,8 @@ def ucard(r):
     un = "@" + esc(r["username"]) if r["username"] else "—"
     jd = datetime.fromtimestamp(r["joined"] or 0, TZ).strftime("%d.%m.%Y")
     return (f"👤 <b>{nm}</b> {un}\n🆔 <code>{r['id']}</code>\n📱 {r['phone'] or '—'}\n"
-            f"💎 Balans: <b>{r['balance']}</b> (jami: {r['earned']})\n⭐ Ball: {r['points']} | 👥 Takliflar: {r['refs']}\n"
+            f"💎 Balans: <b>{r['balance']}</b> (jami: {r['earned']})\n💰 So'm balans: <b>{fmt_sum(r['sum_bal'])}</b>\n"
+            f"⭐ Ball: {r['points']} | 👥 Takliflar: {r['refs']}\n"
             f"🎮 FF ID: {esc(r['ff_id']) or '—'}\n🚫 Ban: {'ha' if r['banned'] else 'yoq'} | ✔️ Tasdiq: {'ha' if r['verified'] else 'yoq'}\n"
             f"📅 {jd} | Taklif qilgan: {r['ref_by'] or '—'}")
 
@@ -1988,6 +2198,7 @@ def ukb(r):
     return IM([[IB("✅ Unban" if r["banned"] else "🚫 Ban", callback_data=f"au:ban:{uid}"),
                 IB("✉️ Xabar", callback_data=f"au:msg:{uid}")],
                [IB("💎 Almaz ±", callback_data=f"au:bal:{uid}"), IB("⭐ Ball ±", callback_data=f"au:pts:{uid}")],
+               [IB("💰 So'm balans ±", callback_data=f"au:sbal:{uid}")],
                back()])
 
 
@@ -2021,6 +2232,9 @@ async def st_adm_uval(update, ctx, s, t):
     n = int(t)
     if s["f"] == "bal":
         credit(s["uid"], n)
+    elif s["f"] == "sbal":
+        ex("UPDATE users SET sum_bal=CASE WHEN COALESCE(sum_bal,0)+?<0 THEN 0 ELSE COALESCE(sum_bal,0)+? END WHERE id=?",
+           (n, n, s["uid"]))
     else:
         ex("UPDATE users SET points=CASE WHEN points+?<0 THEN 0 ELSE points+? END WHERE id=?", (n, n, s["uid"]))
     clrst(ctx)
@@ -2301,13 +2515,14 @@ MENU = {
     B_NAST: nast_menu, B_ALMAZ: almaz_menu, B_AI: ai_menu, B_ADMIN: admin_panel,
     B_EARN: earn, B_PROMO: promo_menu, B_SPIN: spin_menu, B_BOXMENU: box_menu, B_ZAR: zar_menu,
     B_GUESS: guess_menu, B_PARTNER: partner_menu, B_TOP: top, B_PROF: profile, B_LVL: level_menu,
-    B_SHOP: shop_menu, B_YT: yt_menu, B_HORROR: horror_menu,
+    B_SHOP: shop_menu, B_YT: yt_menu, B_HORROR: horror_menu, B_WALLET: wallet_menu,
     L_SPIN: spin_choose, L_MYSPIN: my_spins, L_BONUS: bonus_menu, L_PHIST: promo_hist,
     L_FIND: partner_find, L_AD: ad_start, L_PASS: passport, L_GUIDE: guide,
     L_HELP: help_start, L_AICHAT: ai_chat_start, L_AICHAR: ai_char_start,
     L_AINICK: ai_nick_start, L_AISENS: phone_menu,
     L_SVC: cat_handler("service"), L_MYORD: my_orders,
     L_FACT: fact_send, L_STORY: story_send, L_CURSE: curse_send,
+    L_TOPUP: topup_start, L_DBUY: dbuy_menu,
 }
 for _k, _v in CATS.items():
     if _k != "service":
@@ -2323,6 +2538,7 @@ STATES = {
     "adm_item_add": st_adm_item_add, "adm_item_ed": st_adm_item_ed, "adm_lg": st_adm_lg,
     "adm_adm": st_adm_adm, "adm_nbrand": st_adm_nbrand, "adm_nmodel": st_adm_nmodel,
     "adm_npadd": st_adm_npadd, "adm_npedit": st_adm_npedit,
+    "tp_amt": st_tp_amt, "dm_ffid": st_dm_ffid,
 }
 
 CB = {"cap": cb_cap, "sub": cb_sub, "spin": cb_spin, "bonus": cb_bonus, "ptr": cb_ptr, "pp": cb_pp,
@@ -2331,8 +2547,9 @@ CB = {"cap": cb_cap, "sub": cb_sub, "spin": cb_spin, "bonus": cb_bonus, "ptr": c
       "ar": cb_ar, "at": cb_at, "ae": cb_ae, "al": cb_al, "aa": cb_aa, "au": cb_au,
       "bx": cb_bx, "zt": cb_zt, "gs": cb_gs, "gm": cb_gm,
       "nst": cb_nst, "nb": cb_nb, "nm": cb_nm, "np": cb_np, "nref": cb_nref, "nhelp": cb_nhelp,
-      "ncust": cb_ncust, "nai": cb_nai, "na": cb_na}
-ADMIN_CB = {"ord", "wd", "a", "as", "ac", "ap", "ar", "at", "ae", "al", "aa", "au", "na"}
+      "ncust": cb_ncust, "nai": cb_nai, "na": cb_na,
+      "tp": cb_tp, "dp": cb_dp, "tu": cb_tu}
+ADMIN_CB = {"ord", "wd", "a", "as", "ac", "ap", "ar", "at", "ae", "al", "aa", "au", "na", "tp"}
 
 
 async def route_text(update, ctx, t):
@@ -2365,6 +2582,10 @@ async def on_msg(update, ctx):
     s = getst(ctx)
     if s and s["n"] in ("adm_bc", "adm_rs") and is_admin(uid):
         return await adm_media(update, ctx, s)
+    if s and s["n"] == "tp_chek" and not (m.text and (m.text == B_BACK or m.text in MENU)):
+        if not await gate(update, ctx):
+            return
+        return await tp_receipt(update, ctx, s)
     if m.text:
         return await route_text(update, ctx, m.text)
 
@@ -2408,6 +2629,202 @@ async def menu_cmd(update, ctx):
 
 async def on_error(update, ctx):
     log.error("Xato: %s", ctx.error, exc_info=ctx.error)
+
+
+# ───────────────────────── MINI APP (Flask API) ─────────────────────────
+def verify_init(init_data):
+    """Telegram WebApp initData imzosini tekshiradi. Muvaffaqiyatli bo'lsa user id qaytaradi."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
+        recv_hash = parsed.pop("hash", None)
+        if not recv_hash:
+            return None
+        dcs = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, recv_hash):
+            return None
+        if ts() - int(parsed.get("auth_date", "0")) > 86400:
+            return None
+        return int(json.loads(parsed["user"])["id"])
+    except Exception:
+        return None
+
+
+def api_user():
+    uid = verify_init(request.headers.get("X-Init-Data", ""))
+    if uid is None:
+        return None, (jsonify(ok=False, msg="Telegram ichida oching"), 401)
+    r = get_user(uid)
+    if not r or r["banned"] or not r["verified"]:
+        return None, (jsonify(ok=False, msg="Avval botda /start bosing va ro'yxatdan o'ting"), 403)
+    return r, None
+
+
+MINIAPP_HTML = """<!doctype html>
+<html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>KAROCHI Almaz</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#0f1117;--card:#1a1d27;--tx:#f2f2f2;--mut:#9aa0ab;--acc:#ff7a1a;--ok:#2ecc71;--bd:#2a2e3a}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx);padding:14px 14px 90px}
+h1{font-size:20px;margin:6px 0 12px}
+.bal{background:linear-gradient(135deg,#ff7a1a,#ff3d6e);border-radius:16px;padding:16px;margin-bottom:14px}
+.bal small{opacity:.85}.bal b{display:block;font-size:26px;margin-top:4px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pk{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:12px;text-align:center}
+.pk .d{font-size:18px;font-weight:700}
+.pk .b{font-size:12px;color:var(--mut);margin-top:2px}
+.pk .p{font-size:14px;margin:8px 0;color:var(--ok);font-weight:600}
+button{width:100%;border:0;border-radius:12px;padding:11px;font-size:15px;font-weight:600;background:var(--acc);color:#fff;cursor:pointer}
+button.sec{background:var(--card);border:1px solid var(--bd);color:var(--tx)}
+button:disabled{opacity:.5}
+.fixed{position:fixed;left:0;right:0;bottom:0;padding:12px 14px;background:var(--bg);border-top:1px solid var(--bd)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-end}
+.modal.on{display:flex}
+.sheet{background:var(--card);width:100%;border-radius:18px 18px 0 0;padding:18px}
+input{width:100%;padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--tx);font-size:16px;margin:8px 0 12px}
+.msg{text-align:center;color:var(--mut);margin-top:30px}
+.note{font-size:12px;color:var(--mut);margin:10px 0}
+</style></head>
+<body>
+<h1>💎 Almaz do'koni</h1>
+<div class="bal"><small>💰 Pul balansingiz</small><b id="bal">—</b></div>
+<div id="packs" class="grid"></div>
+<p class="note">Almaz narxi balansdan yechiladi. Admin FF ID ga almazni yuborgach balansdan ayriladi.</p>
+<div id="msg" class="msg"></div>
+<div class="fixed"><button class="sec" onclick="topup()">💳 Balans to'ldirish</button></div>
+
+<div class="modal" id="m">
+ <div class="sheet">
+  <div id="mt" style="font-weight:700;margin-bottom:6px"></div>
+  <label>🆔 Free Fire ID</label>
+  <input id="ff" inputmode="numeric" placeholder="Masalan: 123456789">
+  <button id="go" onclick="buy()">✅ Tasdiqlash</button>
+  <button class="sec" style="margin-top:8px" onclick="closeM()">Bekor qilish</button>
+ </div>
+</div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const initData = tg ? tg.initData : "";
+let packs = [], sel = -1, botName = "";
+
+function fmt(n){ return String(n).replace(/\\B(?=(\\d{3})+(?!\\d))/g, " ") + " so'm"; }
+function say(t){ if (tg && tg.showAlert) tg.showAlert(t); else alert(t); }
+
+async function api(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json","X-Init-Data":initData},
+                               body: JSON.stringify(body||{})});
+  let j = {}; try { j = await r.json(); } catch(e){}
+  return {ok: r.ok, j};
+}
+
+async function load(){
+  if (!initData){ document.getElementById("msg").textContent = "Bu sahifani Telegram ichidan oching."; return; }
+  const {ok, j} = await api("/api/me");
+  if (!ok){ document.getElementById("msg").textContent = j.msg || "Xatolik"; return; }
+  botName = j.bot;
+  document.getElementById("bal").textContent = fmt(j.sum_bal);
+  packs = j.packs;
+  document.getElementById("packs").innerHTML = packs.map((p,i)=>
+    `<div class="pk"><div class="d">💎 ${p.diamonds}</div><div class="b">🎁 bonus bilan ${p.bonus}</div>
+     <div class="p">${fmt(p.price)}</div><button onclick="openM(${i})">Sotib olish</button></div>`).join("");
+}
+
+function openM(i){
+  sel = i;
+  document.getElementById("mt").textContent = `💎 ${packs[i].diamonds} almaz — ${fmt(packs[i].price)}`;
+  document.getElementById("ff").value = "";
+  document.getElementById("m").classList.add("on");
+}
+function closeM(){ document.getElementById("m").classList.remove("on"); }
+
+async function buy(){
+  const ff = document.getElementById("ff").value.trim();
+  if (!/^\\d{5,15}$/.test(ff)) { say("FF ID faqat raqam (5-15 ta)"); return; }
+  const btn = document.getElementById("go"); btn.disabled = true;
+  const {ok, j} = await api("/api/buy", {idx: sel, ff});
+  btn.disabled = false;
+  say(j.msg || "Xatolik");
+  if (ok){ closeM(); load(); }
+}
+
+function topup(){
+  if (tg && botName) tg.openTelegramLink(`https://t.me/${botName}?start=topup`);
+  else say("Botda /menu → Mening balansim → Balans to'ldirish");
+}
+load();
+</script>
+</body></html>"""
+
+web = Flask(__name__)
+
+
+@web.route("/")
+def index():
+    return "KAROCHI ishlayapti 🔥"
+
+
+@web.route("/app")
+def miniapp():
+    return Response(MINIAPP_HTML, mimetype="text/html")
+
+
+@web.route("/api/me", methods=["POST"])
+def api_me():
+    r, err = api_user()
+    if err:
+        return err
+    return jsonify(ok=True, sum_bal=int(r["sum_bal"] or 0), bot=BOT["username"],
+                   packs=[{"diamonds": d, "bonus": b, "price": p} for d, b, p in DPACKS])
+
+
+@web.route("/api/buy", methods=["POST"])
+def api_buy():
+    r, err = api_user()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    try:
+        idx = int(data.get("idx", -1))
+    except (TypeError, ValueError):
+        idx = -1
+    ff = str(data.get("ff", "")).strip()
+    if not (0 <= idx < len(DPACKS)):
+        return jsonify(ok=False, msg="Paket topilmadi"), 400
+    if not re.fullmatch(r"\d{5,15}", ff):
+        return jsonify(ok=False, msg="FF ID faqat raqam (5-15 ta)"), 400
+    dm, bonus, uzs = DPACKS[idx]
+    if int(r["sum_bal"] or 0) < uzs:
+        return jsonify(ok=False, msg=f"Balans yetarli emas. Kerak: {fmt_sum(uzs)}"), 400
+    upd(r["id"], ff_id=ff)
+    oid = ex("INSERT INTO orders(user_id,item_id,name,cat,price,ff_id,note,status,ts,notified) "
+             "VALUES(?,?,?,?,?,?,?,'pending',?,0)",
+             (r["id"], 0, f"{dm} 💎", "dm", uzs, ff, f"Bonus bilan: {bonus} 💎 (mini app)", ts())).lastrowid
+    return jsonify(ok=True, msg=f"✅ Buyurtma #{oid} qabul qilindi! Admin bajargandan keyin "
+                                f"{fmt_sum(uzs)} balansdan yechiladi.")
+
+
+def run_web():
+    web.run(host="0.0.0.0", port=PORT)
+
+
+def keepalive():
+    url = EXT_URL
+    if not url:
+        return
+    while True:
+        time.sleep(600)
+        try:
+            httpx.get(url, timeout=20)
+        except Exception:
+            pass
 
 
 # ───────────────────────── AVTO-BACKUP (Telegram kanal) ─────────────────────────
@@ -2465,9 +2882,10 @@ async def try_restore(bot):
         t = sqlite3.connect(tmp)
         t.execute("SELECT COUNT(*) FROM users")
         t.close()
-        db.close()
-        shutil.move(tmp, DB_PATH)
-        connect()
+        with DB_LOCK:
+            db.close()
+            shutil.move(tmp, DB_PATH)
+            connect()
         _bk["msg"] = pm.message_id
         log.info("Baza Telegram backupdan tiklandi")
         return True
@@ -2487,6 +2905,7 @@ async def backup_loop(app):
 async def post_init(app):
     me = await app.bot.get_me()
     BOT["username"] = me.username or ""
+    app.bot_data["notif_task"] = asyncio.create_task(notify_loop(app.bot))
     if IS_PG:
         log.info("Postgres (Neon) ishlatilmoqda — ma'lumotlar doimiy.")
         return
@@ -2501,31 +2920,7 @@ async def post_stop(app):
     await make_backup(app.bot, force=True)
 
 
-# ───────────────────────── WEB (Render keep-alive) ─────────────────────────
-web = Flask(__name__)
-
-
-@web.route("/")
-def index():
-    return "KAROCHI ishlayapti 🔥"
-
-
-def run_web():
-    web.run(host="0.0.0.0", port=PORT)
-
-
-def keepalive():
-    url = os.getenv("RENDER_EXTERNAL_URL")
-    if not url:
-        return
-    while True:
-        time.sleep(600)
-        try:
-            httpx.get(url, timeout=20)
-        except Exception:
-            pass
-
-
+# ───────────────────────── MAIN ─────────────────────────
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN topilmadi!")
